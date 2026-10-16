@@ -1,0 +1,28 @@
+# cct — one table per project, one entry per Claude session.
+# Each session is [name, session-id] or [name, session-id, folder].
+
+[settings]
+claude = "claude"
+interactive_shell = false
+terminal = "auto"
+sleep_hours = 3
+
+[shop]
+title = "Shop"
+dir = "~/code/shop"
+keywords = ["checkout", "stripe", "cart"]
+sessions = [
+  ["Checkout rewrite", "3f6c2a1e-0b7d-4c55-9d1a-6f0e2b8c4a11"],
+  ["Flaky e2e tests", "8a1d9e3b-2c4f-4b6a-a0e7-1c5d3f9b2e77"],
+]
+splits = [
+  ["Checkout rewrite", "Flaky e2e tests", "right"],
+]
+
+[blog]
+title = "Blog"
+dir = "~/code/blog"
+keywords = ["post", "draft", "seo"]
+sessions = [
+  ["Launch post", "c2b7e4a9-5d1f-4e3c-8b6a-9f2d0e1c7a55"],
+]
