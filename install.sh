@@ -11,7 +11,15 @@ command -v tmux >/dev/null || echo "note: tmux not found — install it before u
 command -v fzf >/dev/null || echo "note: fzf is optional; without it cct shows a numbered menu"
 
 mkdir -p "$BIN"
-if [ -f "$(dirname "$0")/cct" ]; then cp "$(dirname "$0")/cct" "$BIN/cct"; else curl -fsSL "$SRC" -o "$BIN/cct"; fi
+# Use the local copy only when this script itself is run from a checkout
+# (`./install.sh`); under `curl … | sh`, $0 is just "sh" and we download.
+HERE=""
+case "$0" in */install.sh|install.sh) [ -f "$0" ] && HERE=$(cd "$(dirname "$0")" && pwd) ;; esac
+if [ -n "$HERE" ] && [ -f "$HERE/cct" ]; then
+  cp "$HERE/cct" "$BIN/cct"
+else
+  curl -fsSL "$SRC" -o "$BIN/cct.tmp" && mv "$BIN/cct.tmp" "$BIN/cct"
+fi
 chmod +x "$BIN/cct"
 echo "installed $BIN/cct"
 case ":$PATH:" in *":$BIN:"*) ;; *) echo "add $BIN to your PATH";; esac

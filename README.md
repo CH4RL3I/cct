@@ -58,7 +58,7 @@ Or clone the repo and run `./install.sh`, or just copy `cct` anywhere on your `P
 | `cct open [project …]` | Open projects. Ghostty on macOS: a window per project, a tab per session. Other terminals: sessions start in tmux and you attach to the first |
 | `cct ls` | Every session: running / asleep / waiting for ↵ / off |
 | `cct new <project> "Name"` | Start a new Claude session in the project folder |
-| `cct save` | Add sessions started with `cct new` to the list |
+| `cct save` | Add sessions started with `cct new` to the list (from then on they sleep and resume like the others) |
 | `cct sort [--auto]` | File recent sessions into projects (`--auto`: only the unambiguous ones, never asks) |
 | `cct title` | Set each session's Claude title to "Project · Name", so `/resume` lists them nicely |
 | `cct split <side> <main> [right\|down\|left\|up]` | Show `<side>` as a split pane in `<main>`'s tab (Ghostty) |
@@ -74,10 +74,12 @@ A session is only put to sleep when **all** of these hold. Anything else keeps i
 - it runs inside a tmux session started by `cct`, so the tab has the ↵ loop to come back to,
 - Claude reports it as `idle`, and has for at least N hours,
 - the tmux session saw no output or input for N hours,
-- its tab is not the one in front of you (Ghostty),
-- Claude has no running shell child, i.e. no background task (MCP servers don't count).
+- its tab is not the one in front of you (Ghostty on macOS; if cct can't tell which tab is in front, it keeps them all),
+- Claude has no running shell child, i.e. no command from its Bash tool is still running (MCP servers don't count).
 
-Sleeping sends `SIGTERM`, the same as closing Claude normally. The transcript is already on disk; `claude --resume <id>` continues it.
+That last rule is a heuristic: a background job that replaced its shell with another program (`exec python worker.py`) isn't detected. Use `--dry-run` and a longer `--hours` if you rely on long silent jobs.
+
+Sleeping sends `SIGTERM` to the Claude process only after checking that the pid still belongs to the same Claude process (command and start time). The transcript is already on disk; `claude --resume <id>` continues it.
 
 ## Configuration
 
@@ -110,7 +112,7 @@ splits = [["Main session", "Side session", "right"]]
 - `~/.claude/sessions/<pid>.json` — which sessions are running and whether they're idle,
 - `~/.claude/projects/*/<session-id>.jsonl` — transcripts, for `cct sort` (folder, title, first messages) and `cct title` (it appends one `custom-title` line).
 
-`CLAUDE_CONFIG_DIR` and extra `~/.claude-*` profiles are picked up too. Since these are Claude Code internals, a future Claude Code release could change them; `cct ls` will then show sessions as "off" rather than doing anything harmful.
+`CLAUDE_CONFIG_DIR` and extra `~/.claude-*` profiles are picked up too. Since these are Claude Code internals, a future Claude Code release could change them; cct then treats sessions as not running and never puts them to sleep rather than guessing.
 
 ## Limitations
 

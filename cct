@@ -27,23 +27,28 @@ Config: ~/.config/cct/sessions.toml (override with CCT_CONFIG). Closing a tab en
 nothing: the session keeps running in tmux and `cct` brings it back. After a reboot,
 `cct open` rebuilds everything and resumes each session with `claude --resume`.
 """
-import glob, json, os, re, shlex, shutil, signal, subprocess, sys, time, tomllib, unicodedata
+import glob, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time, tomllib, unicodedata
 from pathlib import Path
+from xml.sax.saxutils import escape as xml_escape
 
 __version__ = "0.1.0"
 
 HOME = Path.home()
-CONF = Path(os.environ.get("CCT_CONFIG", HOME / ".config" / "cct" / "sessions.toml")).expanduser()
-STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state")) / "cct"
+CONF = Path(os.environ.get("CCT_CONFIG", HOME / ".config" / "cct" / "sessions.toml")).expanduser().resolve()
+STATE = (Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state")).expanduser() / "cct").resolve()
 ASLEEP = STATE / "asleep"                 # one marker per session: when it was put to sleep
 SLEEPLOG = STATE / "sleep.log"
 IGNORED = CONF.parent / "ignored.txt"
 SELF = str(Path(__file__).resolve())
 MACOS = sys.platform == "darwin"
-SHELLS = {"zsh", "bash", "sh", "dash", "fish"}   # shell children of Claude = running background tasks
+SHELLS = {"zsh", "bash", "sh", "dash", "fish", "ksh", "tcsh"}  # shell children of Claude = running Bash-tool commands
+UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+DIRECTIONS = ("right", "down", "left", "up")
 # A Claude process started from inside another Claude session inherits these and
 # then saves no transcript. The tmux server keeps the environment of the client
-# that started it, so every tmux call here runs with a cleaned environment.
+# that started it, so tmux runs with a cleaned environment and the server's global
+# environment is cleaned too before cct creates a session.
 CHILD_ENV_STRIP = ("CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_ATTENDED",
                    "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_ENTRYPOINT",
                    "CLAUDE_CODE_EXECPATH", "CLAUDECODE")
@@ -58,7 +63,7 @@ EXAMPLE = """\
 
 [settings]
 claude = "claude"            # command that starts Claude; a shell function needs interactive_shell
-interactive_shell = false    # run the pane as `$SHELL -ilc` so functions/aliases from your rc work
+interactive_shell = false    # start Claude via `$SHELL -ilc` so functions/aliases from your rc work
 terminal = "auto"            # auto | ghostty | tmux
 sleep_hours = 3
 
@@ -82,6 +87,13 @@ def die(msg):
     sys.exit(f"cct: {msg}")
 
 
+def me():
+    """How to call this script again, with the same config and state (for tabs, panes, schedulers)."""
+    return (f"env PATH={shlex.quote(os.environ.get('PATH', '/usr/bin:/bin'))} "
+            f"CCT_CONFIG={shlex.quote(str(CONF))} XDG_STATE_HOME={shlex.quote(str(STATE.parent))} "
+            f"{shlex.quote(sys.executable)} {shlex.quote(SELF)}")
+
+
 # --- Config -------------------------------------------------------------------
 def load_all():
     if not CONF.exists():
@@ -97,12 +109,24 @@ def settings(raw=None):
 
 
 def load():
-    """Projects only (everything except [settings])."""
-    return {k: v for k, v in load_all().items() if k != "settings" and isinstance(v, dict)}
+    """Projects only (everything except [settings]); session ids must be UUIDs."""
+    cfg = {k: v for k, v in load_all().items() if k != "settings" and isinstance(v, dict)}
+    for p, d in cfg.items():
+        for e in d.get("sessions", []):
+            if len(e) < 2 or not UUID.match(str(e[1])):
+                die(f"[{p}] session {e!r}: the second field must be a Claude session id (a UUID)")
+        for sp in d.get("splits", []):
+            if len(sp) > 2 and sp[2] not in DIRECTIONS:
+                die(f"[{p}] split {sp!r}: direction must be one of {', '.join(DIRECTIONS)}")
+    return cfg
 
 
 def q(s):
     return json.dumps(s, ensure_ascii=False)
+
+
+def key(p):
+    return p if BARE_KEY.match(p) else q(p)
 
 
 def render(header, sett, cfg):
@@ -110,11 +134,11 @@ def render(header, sett, cfg):
     if sett:
         out.append("[settings]")
         for k, v in sett.items():
-            out.append(f"{k} = {json.dumps(v, ensure_ascii=False)}")
+            out.append(f"{key(k)} = {json.dumps(v, ensure_ascii=False)}")
         out.append("")
     for p, d in cfg.items():
         kw = ", ".join(q(x) for x in d.get("keywords", []))
-        out += [f"[{p}]", f"title = {q(d.get('title', p))}", f"dir = {q(d.get('dir', '~'))}",
+        out += [f"[{key(p)}]", f"title = {q(d.get('title', p))}", f"dir = {q(d.get('dir', '~'))}",
                 f"keywords = [{kw}]", "sessions = ["]
         out += ["  [" + ", ".join(q(x) for x in e) + "]," for e in d.get("sessions", [])]
         out += ["]"]
@@ -136,10 +160,13 @@ def save(cfg):
     while header and not header[-1].strip():
         header.pop()
     text = render(header, load_all().get("settings"), cfg)
-    tomllib.loads(text)  # never write a file we cannot read back
-    tmp = CONF.with_suffix(".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    tmp.replace(CONF)
+    back = tomllib.loads(text)  # never write a file we cannot read back to the same projects
+    if {k for k in back if k != "settings"} != set(cfg):
+        die("refusing to save: the rendered config would change the project list")
+    fd, tmp = tempfile.mkstemp(dir=CONF.parent, prefix=".sessions.", suffix=".tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, CONF)
 
 
 def entries(cfg):
@@ -160,13 +187,25 @@ def sdir(d, sid):
     return folder(d)
 
 
+def tilde(path, home=None):
+    home = home or str(HOME)
+    if path == home:
+        return "~"
+    return "~" + path[len(home):] if path.startswith(home + os.sep) else path
+
+
 def slug(s):
     s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
-    return re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:32] or "session"
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-")[:24] or "session"
 
 
-def tname(p, name):
-    return f"{p}-{slug(name)}"
+def tname(p, name, sid):
+    """tmux session name: readable, and unique because it ends in the session id."""
+    return f"{slug(p)}-{slug(name)}-{sid[:8]}"
+
+
+def exact(n):
+    return f"={n}:"  # tmux target without prefix matching; the colon makes it valid for pane and option commands too
 
 
 def label(d, name):
@@ -182,11 +221,25 @@ def claude_dirs():
     return sorted(ds)
 
 
-def is_claude(pid):
-    """Does the pid really belong to Claude? A session file can outlive its process,
-    and the OS then hands its pid to something else."""
-    r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
-    return r.returncode == 0 and "claude" in r.stdout.lower()
+def looks_like_claude(command):
+    t = command.split()
+    return bool(t) and (os.path.basename(t[0]) == "claude" or
+                        any(x.endswith(("claude-code/cli.js", "claude-code/cli.mjs")) for x in t[:3]))
+
+
+def is_claude(pid, proc_start=None):
+    """Is this pid the Claude process the session file describes? A session file can
+    outlive its process and the OS hands the pid to something else, so the command
+    must be Claude and, when the file records it, the start time must match."""
+    r = subprocess.run(["ps", "-o", "lstart=", "-o", "command=", "-p", str(pid)],
+                       capture_output=True, text=True, env={**env(), "LC_ALL": "C"})
+    if r.returncode != 0 or not r.stdout.strip():
+        return False
+    line = r.stdout.strip()
+    started, command = line[:24], line[24:].strip()  # lstart is a fixed 24-char date
+    if not looks_like_claude(command):
+        return False
+    return proc_start is None or " ".join(proc_start.split()) == " ".join(started.split())
 
 
 def session_files():
@@ -205,7 +258,7 @@ def running():
     for f in session_files():
         try:
             o = json.load(open(f))
-            if is_claude(o["pid"]):
+            if is_claude(o["pid"], o.get("procStart")):
                 r[o["sessionId"]] = o["pid"]
         except Exception:
             pass
@@ -213,7 +266,11 @@ def running():
 
 
 def tmux_bin():
-    t = shutil.which("tmux")
+    # GUI terminals and launchd start with a minimal PATH, so also look where
+    # Homebrew, MacPorts and Nix put tmux.
+    t = shutil.which("tmux") or next((x for x in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux",
+                                                 "/opt/local/bin/tmux", str(HOME / ".nix-profile/bin/tmux"))
+                                      if os.access(x, os.X_OK)), None)
     if not t:
         die("tmux not found — install it first (brew install tmux / apt install tmux)")
     return t
@@ -228,47 +285,69 @@ def tmux_sessions():
     return set(r.stdout.split()) if r.returncode == 0 else set()
 
 
+def clean_tmux_env():
+    for k in CHILD_ENV_STRIP:
+        tmux("set-environment", "-g", "-u", k)
+
+
+def own_session():
+    pane = os.environ.get("TMUX_PANE")
+    if not pane:
+        return None
+    r = tmux("display-message", "-p", "-t", pane, "#{session_name}")
+    return r.stdout.strip() or None
+
+
 # --- Starting a session inside tmux --------------------------------------------
-def shell_cmd(script, sett):
-    sh = sett["shell"]
-    return f"{shlex.quote(sh)} {'-ilc' if sett['interactive_shell'] else '-lc'} {shlex.quote(script)}"
+def claude_cmd(args, sett):
+    """The command line that starts Claude. The pane loop itself is POSIX sh, so a
+    fish login shell works; a wrapper function from the rc file needs interactive_shell."""
+    line = f"{sett['claude']} {args}"
+    if sett["interactive_shell"]:
+        return f"{shlex.quote(sett['shell'])} -ilc {shlex.quote(line)}"
+    return line
+
+
+def loop_script(sid, title, sett, first_wait):
+    """waiter → claude --resume → waiter … ; Ctrl-C at the ↵ prompt leaves the loop,
+    clears the sleep flag (no loop to come back to) and drops to a login shell."""
+    w = f"{me()} _wait {sid} {shlex.quote(title)}"
+    return (f"{w}{' --wait' if first_wait else ''} && "
+            f"while true; do {claude_cmd('--resume ' + sid, sett)}; {w} --wait --after || break; done; "
+            f"{me()} _nosleep; exec {shlex.quote(sett['shell'])} -l")
 
 
 def pane_script(d, name, sid, wait, sett):
-    """What runs in the tmux pane: the waiter, then `claude --resume`, then the waiter
-    again (↵ wakes the session after /exit or after `cct sleep`). Only Ctrl-C at the
-    ↵ prompt drops to a plain shell."""
-    w = f"{shlex.quote(sys.executable)} {shlex.quote(SELF)} _wait {sid} {shlex.quote(label(d, name))}"
-    script = (f"cd {shlex.quote(sdir(d, sid))} && {w}{' --wait' if wait else ''} && "
-              f"while true; do {sett['claude']} --resume {sid}; {w} --wait --after || break; done; "
-              f"exec {shlex.quote(sett['shell'])} -l")
-    return shell_cmd(script, sett)
+    return f"cd {shlex.quote(sdir(d, sid))} && {loop_script(sid, label(d, name), sett, wait)}"
 
 
 def ensure(p, d, name, sid, wait, sett):
-    n = tname(p, name)
+    n = tname(p, name, sid)
     if n not in tmux_sessions():
-        r = tmux("new-session", "-d", "-s", n, "-c", sdir(d, sid), pane_script(d, name, sid, wait, sett))
-        if r.returncode != 0 and tmux("has-session", "-t", n).returncode != 0:
+        clean_tmux_env()
+        r = tmux("new-session", "-d", "-s", n, "-c", sdir(d, sid), f"/bin/sh -c {shlex.quote(pane_script(d, name, sid, wait, sett))}")
+        if r.returncode != 0 and tmux("has-session", "-t", exact(n)).returncode != 0:
             die(f"could not start tmux session {n}: {r.stderr.strip()}")
-        tmux("set-option", "-t", n, "@cct_title", label(d, name))
-        tmux("set-option", "-t", n, "@cct_id", sid)
-        tmux("set-option", "-t", n, "@cct_sleep", "1")  # pane has the ↵ loop, so sleeping is safe
+        tmux("set-option", "-t", exact(n), "@cct_title", label(d, name))
+        tmux("set-option", "-t", exact(n), "@cct_id", sid)
+        tmux("set-option", "-t", exact(n), "@cct_sleep", "1")  # pane has the ↵ loop, so sleeping is safe
     return n
 
 
 def attach(n):
     t = tmux_bin()
     if os.environ.get("TMUX"):
-        os.execvpe(t, [t, "switch-client", "-t", n], env())
-    os.execvpe(t, [t, "attach-session", "-t", n], env())
+        os.execvpe(t, [t, "switch-client", "-t", exact(n)], env())
+    os.execvpe(t, [t, "attach-session", "-t", exact(n)], env())
 
 
 def find(cfg, sid):
-    for p, d, name, s in entries(cfg):
-        if s == sid or s.startswith(sid):
-            return p, d, name, s
-    die(f"session {sid} is not in {CONF}")
+    hits = [x for x in entries(cfg) if x[3] == sid] or [x for x in entries(cfg) if x[3].startswith(sid)]
+    if len(hits) > 1:
+        die(f"{sid} matches several sessions — use more of the id")
+    if not hits:
+        die(f"session {sid} is not in {CONF}")
+    return hits[0]
 
 
 # --- Commands -----------------------------------------------------------------
@@ -285,19 +364,19 @@ def cmd_wait(sid, title, wait, after=False):
     after: Claude just exited in this pane; a process still shutting down does not
     count as 'running elsewhere' and does not skip the ↵ prompt."""
     print(f"\033]0;{title}\007", end="")
-    told = False
     while True:
-        pid = running().get(sid)
-        if not pid:
+        told = False
+        while True:
+            pid = running().get(sid)
+            if not pid:
+                break
+            if not told and not after:
+                print(f"\n  {title}\n  is still running in another window (pid {pid}).")
+                print("  End it there with /exit and this tab takes over (Ctrl-C cancels).")
+                told = True
+            time.sleep(0.5 if after else 2)
+        if told or not wait:
             break
-        if not told and not after:
-            print(f"\n  {title}\n  is still running in another window (pid {pid}).")
-            print("  End it there with /exit and this tab takes over (Ctrl-C cancels).")
-            told = True
-        time.sleep(0.5 if after else 2)
-    if told:
-        wait = False
-    if wait:
         since = asleep_since(sid)
         print(f"\n  {title}\n\n  " + (f"asleep since {since} (memory freed) — ↵ wakes it." if since
                                        else "↵ resumes the session."))
@@ -305,8 +384,17 @@ def cmd_wait(sid, title, wait, after=False):
             input()
         except EOFError:
             return 1
+        if not running().get(sid):  # someone may have resumed it elsewhere while we waited
+            break
+        after = False
     (ASLEEP / sid).unlink(missing_ok=True)
     return 0
+
+
+def cmd_nosleep():
+    n = own_session()
+    if n:
+        tmux("set-option", "-t", exact(n), "-u", "@cct_sleep")
 
 
 def cmd_tab(sid, wait):
@@ -316,7 +404,7 @@ def cmd_tab(sid, wait):
 
 
 def status(p, name, sid, live, tm):
-    n = tname(p, name)
+    n = tname(p, name, sid)
     if sid in live:
         return "running" if n in tm else "running (outside tmux)"
     if n in tm and asleep_since(sid):
@@ -361,7 +449,7 @@ def cmd_pick():
     cfg, live, tm, sett = load(), running(), tmux_sessions(), settings()
     rows = []
     for p, d, name, sid in entries(cfg):
-        mark = "●" if sid in live else ("○" if tname(p, name) in tm else " ")
+        mark = "●" if sid in live else ("○" if tname(p, name, sid) in tm else " ")
         rows.append((f"{mark} {d.get('title', p):<12} {name}", sid))
     sid = choose(rows, "session", "● running  ○ waiting in tmux")
     if sid:
@@ -388,41 +476,67 @@ def ghostty_ready(sec=90):
     return False
 
 
+def has_ghostty():
+    return MACOS and (Path("/Applications/Ghostty.app").exists() or (HOME / "Applications/Ghostty.app").exists())
+
+
 def use_ghostty(sett):
     if sett["terminal"] == "tmux":
         return False
-    has = MACOS and (Path("/Applications/Ghostty.app").exists() or (HOME / "Applications/Ghostty.app").exists())
-    if sett["terminal"] == "ghostty" and not has:
+    if sett["terminal"] == "ghostty" and not has_ghostty():
         die("terminal = \"ghostty\" but Ghostty.app was not found")
-    return has
+    return has_ghostty()
 
 
-def ghostty_script(p, d, now, python=None):
+def layout(d):
+    """[(name, sid, main_or_None, direction)] — tabs first, then each split after the
+    session it splits (also for chains like C beside B beside A)."""
+    side = {x[1]: (x[0], x[2] if len(x) > 2 else "right") for x in d.get("splits", [])}
+    sessions = d.get("sessions", [])
+    names = {e[0] for e in sessions}
+    placed, out = set(), []
+    pending = list(sessions)
+    while pending:
+        progress = False
+        for e in list(pending):
+            main_, direction = side.get(e[0], (None, None))
+            if main_ and main_ in names and main_ != e[0] and main_ not in placed:
+                continue  # wait until the session it splits is placed
+            if main_ not in names or main_ == e[0]:
+                main_, direction = None, None
+            out.append((e[0], e[1], main_, direction))
+            placed.add(e[0])
+            pending.remove(e)
+            progress = True
+        if not progress:  # a cycle: open the rest as plain tabs
+            out += [(e[0], e[1], None, None) for e in pending]
+            break
+    return out
+
+
+def ghostty_script(p, d, now, cmd_prefix=None):
     """AppleScript that opens one Ghostty window for project p: a tab per session,
     sessions listed in `splits` share their main session's tab."""
-    python = python or sys.executable
+    cmd_prefix = cmd_prefix or me()
     z = ['tell application "Ghostty"']
-    side = {x[1]: (x[0], x[2] if len(x) > 2 else "right") for x in d.get("splits", [])}
-    tabvar, tabs = {}, 0
-    order = [e for e in d.get("sessions", []) if e[0] not in side] + \
-            [e for e in d.get("sessions", []) if e[0] in side]
-    for e in order:
-        name, sid = e[0], e[1]
-        cmd = f"{shlex.quote(python)} {shlex.quote(SELF)} _tab {sid}" + ("" if now else " --wait")
+    term, tabs = {}, 0
+    for name, sid, main_, direction in layout(d):
+        cmd = f"{cmd_prefix} _tab {sid}" + ("" if now else " --wait")
         z += ["set cfg to new surface configuration",
               f"set initial working directory of cfg to {as_str(sdir(d, sid))}",
               f"set command of cfg to {as_str(cmd)}"]
-        if name in side and side[name][0] in tabvar:
-            main_, direction = side[name]
-            z.append(f"split (focused terminal of {tabvar[main_]}) direction {direction} with configuration cfg")
-            continue
-        v = f"t{len(tabvar)}"
-        tabvar[name] = v
-        if tabs == 0:
-            z += ["set win to new window with configuration cfg", f"set {v} to selected tab of win"]
+        v = f"t{len(term)}"
+        if main_:
+            assert direction in DIRECTIONS
+            z.append(f"set {v} to split ({term[main_]}) direction {direction} with configuration cfg")
+        elif tabs == 0:
+            z += ["set win to new window with configuration cfg",
+                  f"set {v} to focused terminal of selected tab of win"]
+            tabs += 1
         else:
-            z.append(f"set {v} to new tab in win with configuration cfg")
-        tabs += 1
+            z += [f"set tb to new tab in win with configuration cfg", f"set {v} to focused terminal of tb"]
+            tabs += 1
+        term[name] = v
     z.append("end tell")
     return "with timeout of 180 seconds\n" + "\n".join(z) + "\nend timeout", tabs
 
@@ -467,14 +581,28 @@ def cmd_new(p, name):
     if p not in cfg:
         die(f"no project {p} ({', '.join(cfg)})")
     d = cfg[p]
-    n = tname(p, name)
-    script = (f"cd {shlex.quote(folder(d))} && {sett['claude']} --name {shlex.quote(label(d, name))}; "
-              f"exec {shlex.quote(sett['shell'])} -l")
-    tmux("new-session", "-d", "-s", n, "-c", folder(d), shell_cmd(script, sett), check=True)
-    tmux("set-option", "-t", n, "@cct_title", label(d, name))
-    tmux("set-option", "-t", n, "@cct_new", f"{p}\t{name}")
+    n = f"{slug(p)}-{slug(name)}-new{int(time.time()) % 100000}"
+    # After Claude exits, `_continue` picks up the id that `cct save` stored and
+    # enters the same ↵ loop as every other session.
+    script = (f"cd {shlex.quote(folder(d))} && {claude_cmd('--name ' + shlex.quote(label(d, name)), sett)}; "
+              f"{me()} _continue || exec {shlex.quote(sett['shell'])} -l")
+    clean_tmux_env()
+    tmux("new-session", "-d", "-s", n, "-c", folder(d), f"/bin/sh -c {shlex.quote(script)}", check=True)
+    tmux("set-option", "-t", exact(n), "@cct_title", label(d, name))
+    tmux("set-option", "-t", exact(n), "@cct_new", f"{p}\t{name}")
     print(f"new: {label(d, name)} — after your first message run `cct save` to add it to the list.")
     attach(n)
+
+
+def cmd_continue():
+    """Pane of a `cct new` session after Claude exited: continue with the ↵ loop."""
+    n = own_session()
+    sid = tmux("show-options", "-v", "-t", exact(n), "@cct_id").stdout.strip() if n else ""
+    if not UUID.match(sid):
+        return 1  # never saved: plain shell
+    p, d, name, sid = find(load(), sid)
+    os.chdir(sdir(d, sid))
+    os.execv("/bin/sh", ["/bin/sh", "-c", loop_script(sid, label(d, name), settings(), True)])
 
 
 def children(pid):
@@ -488,7 +616,7 @@ def children(pid):
 def entry(d, name, sid, cwd):
     """List entry; the folder is only stored when it differs from the project's."""
     if cwd and os.path.realpath(cwd) != os.path.realpath(folder(d)):
-        return [name, sid, cwd.replace(str(HOME), "~", 1)]
+        return [name, sid, tilde(cwd)]
     return [name, sid]
 
 
@@ -499,7 +627,7 @@ def cmd_save():
     r = tmux("list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}\t#{@cct_new}")
     added = 0
     for z in r.stdout.splitlines():
-        n, pid, mark = (z.split("\t") + ["", ""])[:3]
+        n, pid, mark = (z.split("\t", 2) + ["", ""])[:3]
         if not mark:
             continue
         p, name = mark.split("\t", 1) if "\t" in mark else (mark, n)
@@ -507,11 +635,18 @@ def cmd_save():
         if not sid:
             print(f"  {n}: no Claude session found yet (sent the first message?)")
             continue
-        if sid not in known and p in cfg:
+        if p not in cfg:
+            print(f"  {n}: project {p} is gone from the config")
+            continue
+        if sid not in known:
             cfg[p].setdefault("sessions", []).append(entry(cfg[p], name, sid, None))
+            known.add(sid)
             added += 1
-        tmux("set-option", "-t", n, "-u", "@cct_new")
-        tmux("set-option", "-t", n, "@cct_id", sid)
+        final = tname(p, name, sid)
+        tmux("set-option", "-t", exact(n), "-u", "@cct_new")
+        tmux("set-option", "-t", exact(n), "@cct_id", sid)
+        tmux("set-option", "-t", exact(n), "@cct_sleep", "1")  # the pane continues with the ↵ loop
+        tmux("rename-session", "-t", exact(n), final)
     if added:
         save(cfg)
     print(f"{added} new session(s) added.")
@@ -604,7 +739,7 @@ def unsorted(days=3):
     best = {}
     for f in transcripts():
         sid = os.path.basename(f)[:-6]
-        if len(sid) != 36 or sid in known or "observer-sessions" in f:
+        if not UUID.match(sid) or sid in known or "observer-sessions" in f:
             continue
         if time.time() - os.path.getmtime(f) > days * 86400:
             continue
@@ -663,7 +798,7 @@ def cmd_sort(auto):
         return
     rows = [(d.get("title", p), p) for p, d in cfg.items()] + [("(ignore)", "_ignore"), ("(later)", "_later")]
     for sid, cwd, name, text in unclear:
-        print(f"\n{name}\n  {cwd.replace(str(HOME), '~')} · {sid[:8]}\n  \"{text[:160]}…\"")
+        print(f"\n{name}\n  {tilde(cwd)} · {sid[:8]}\n  \"{text[:160]}…\"")
         z = choose(rows, f"project for \"{name}\"") or "_later"
         if z == "_ignore":
             IGNORED.parent.mkdir(parents=True, exist_ok=True)
@@ -676,8 +811,8 @@ def cmd_sort(auto):
 
 
 def cmd_split(side, main_, direction):
-    if direction not in ("right", "down", "left", "up"):
-        die("direction is right, down, left or up")
+    if direction not in DIRECTIONS:
+        die(f"direction is {', '.join(DIRECTIONS)}")
     cfg = load()
     for p, d in cfg.items():
         names = [e[0] for e in d.get("sessions", [])]
@@ -693,12 +828,15 @@ def cmd_split(side, main_, direction):
 
 def cmd_stop(what):
     cfg = load()
-    for p, d, name, sid in entries(cfg):
-        if what in (name, tname(p, name)) or sid.startswith(what):
-            tmux("kill-session", "-t", tname(p, name))
-            print(f"stopped: {label(d, name)} (history kept, `cct` resumes it)")
-            return
-    die(f"{what} not found")
+    hits = [x for x in entries(cfg) if what in (x[2], tname(x[0], x[2], x[3]))] or \
+           [x for x in entries(cfg) if x[3].startswith(what)]
+    if len(hits) > 1:
+        die(f"{what} matches several sessions — use the id from `cct ls`")
+    if not hits:
+        die(f"{what} not found")
+    p, d, name, sid = hits[0]
+    tmux("kill-session", "-t", exact(tname(p, name, sid)))
+    print(f"stopped: {label(d, name)} (history kept, `cct` resumes it)")
 
 
 def cmd_init():
@@ -711,22 +849,23 @@ def cmd_init():
 
 # --- Sleep: stop idle sessions to free memory -----------------------------------
 def front_title():
-    """Title of the selected Ghostty tab if Ghostty is frontmost, else "" (best effort)."""
-    if not MACOS:
+    """Title of the selected Ghostty tab if Ghostty is frontmost, "" if another app is,
+    None if it cannot be told (then no session with a title is put to sleep)."""
+    if not has_ghostty():
         return ""
     script = ('tell application "System Events" to set f to name of first process whose frontmost is true\n'
               'if f is not "ghostty" then return ""\n'
               'tell application "Ghostty" to return name of selected tab of front window')
     try:
         r = osa(script, timeout=5)
-        return r.stdout.strip() if r.returncode == 0 else ""
+        return r.stdout.strip() if r.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return None
 
 
 def shell_children(pid):
-    """Direct children of Claude that are shells (= background tasks). MCP servers
-    (node, uv, python …) do not count."""
+    """Direct children of Claude that are shells (= commands from Claude's Bash tool).
+    MCP servers (node, uv, python …) do not count."""
     r = subprocess.run(["ps", "-o", "pid=,ppid=,comm=", "-A"], capture_output=True, text=True)
     out = []
     for z in r.stdout.splitlines():
@@ -739,22 +878,26 @@ def shell_children(pid):
 def sleep_verdict(s, now, hours, tm, front, shells):
     """May this session sleep? -> (yes, reason). Pure logic, no side effects.
     s: Claude's session file (dict); tm: tmux info {sleep, active, title} or None;
-    front: title of the frontmost terminal tab; shells: shell children of Claude."""
+    front: title of the frontmost Ghostty tab ("" none, None unknown); shells: shell children."""
     limit = hours * 3600
     if s.get("entrypoint") != "cli":
         return False, "not an interactive cli session"
     if not tm:
         return False, "not in tmux"
     if tm["sleep"] != "1":
-        return False, "not started by cct (no ↵ loop) — would end in a bare shell"
+        return False, "no ↵ loop in this pane (not started by cct, or left with Ctrl-C)"
     if s.get("status") != "idle":
         return False, f"status {s.get('status')}"
-    age = now - s.get("statusUpdatedAt", 0) / 1000
+    if not s.get("statusUpdatedAt"):
+        return False, "no idle timestamp in the session file"
+    age = now - s["statusUpdatedAt"] / 1000
     if age < limit:
         return False, f"status unchanged for only {age / 3600:.1f} h"
     quiet = now - tm["active"]
     if quiet < limit:
         return False, f"tmux activity {quiet / 3600:.1f} h ago"
+    if tm["title"] and front is None:
+        return False, "cannot tell which tab is in front"
     if tm["title"] and front == tm["title"]:
         return False, "tab is in front"
     if shells:
@@ -784,10 +927,10 @@ def cmd_sleep(hours, dry):
     for f in session_files():
         try:
             s = json.load(open(f))
-            pid, sid = s["pid"], s["sessionId"]
+            pid, sid = int(s["pid"]), s["sessionId"]
         except Exception:
             continue
-        if s.get("entrypoint") != "cli" or sid in seen or not is_claude(pid):
+        if s.get("entrypoint") != "cli" or sid in seen or not is_claude(pid, s.get("procStart")):
             continue
         seen.add(sid)
         total += 1
@@ -800,6 +943,8 @@ def cmd_sleep(hours, dry):
             continue
         if dry:
             print(f"  SLEEP  {mark}: {why}  [dry run]")
+            continue
+        if not is_claude(pid, s.get("procStart")):  # re-check right before the signal
             continue
         ASLEEP.mkdir(parents=True, exist_ok=True)
         (ASLEEP / sid).write_text(str(int(now)))
@@ -815,28 +960,37 @@ def cmd_sleep(hours, dry):
     print(f"{total} Claude session(s) checked, {slept} put to sleep" + (" (dry run)" if dry else ""))
 
 
+def cron_line():
+    path = os.environ.get("PATH", "/usr/bin:/bin")
+    return f"*/15 * * * * PATH={shlex.quote(path)} {me()} sleep >> {shlex.quote(str(SLEEPLOG))} 2>&1"
+
+
+def plist_text(label_, path):
+    x = lambda s: xml_escape(str(s))
+    args = ["/usr/bin/env", f"CCT_CONFIG={CONF}", f"XDG_STATE_HOME={STATE.parent}", sys.executable, SELF, "sleep"]
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{x(label_)}</string>
+  <key>ProgramArguments</key><array>{''.join(f'<string>{x(a)}</string>' for a in args)}</array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{x(path)}</string></dict>
+  <key>StartInterval</key><integer>900</integer>
+  <key>StandardOutPath</key><string>{x(STATE / "sleep.out.log")}</string>
+  <key>StandardErrorPath</key><string>{x(STATE / "sleep.out.log")}</string>
+</dict></plist>
+"""
+
+
 def cmd_sleep_install():
-    py, me = sys.executable, SELF
+    STATE.mkdir(parents=True, exist_ok=True)
     if not MACOS:
         print("add this line with `crontab -e`:\n")
-        print(f"*/15 * * * * PATH={os.environ.get('PATH', '/usr/bin:/bin')} {py} {me} sleep >> {SLEEPLOG} 2>&1")
+        print(cron_line())
         return
     label_ = "io.github.cct.sleep"
     plist = HOME / "Library" / "LaunchAgents" / f"{label_}.plist"
     plist.parent.mkdir(parents=True, exist_ok=True)
-    STATE.mkdir(parents=True, exist_ok=True)
-    path = os.environ.get("PATH", "/usr/bin:/bin")
-    plist.write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>{label_}</string>
-  <key>ProgramArguments</key><array><string>{py}</string><string>{me}</string><string>sleep</string></array>
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{path}</string></dict>
-  <key>StartInterval</key><integer>900</integer>
-  <key>StandardOutPath</key><string>{STATE / "sleep.out.log"}</string>
-  <key>StandardErrorPath</key><string>{STATE / "sleep.out.log"}</string>
-</dict></plist>
-""")
+    plist.write_text(plist_text(label_, os.environ.get("PATH", "/usr/bin:/bin")))
     uid = os.getuid()
     subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label_}"], capture_output=True)
     r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], capture_output=True, text=True)
@@ -856,6 +1010,10 @@ def main(a):
         sys.exit(cmd_wait(rest[0], rest[1], "--wait" in rest, "--after" in rest))
     if c == "_tab":
         return cmd_tab(rest[0], "--wait" in rest)
+    if c == "_nosleep":
+        return cmd_nosleep()
+    if c == "_continue":
+        sys.exit(cmd_continue())
     if c in ("-V", "--version"):
         return print(f"cct {__version__}")
     if c == "init":
