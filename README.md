@@ -128,6 +128,14 @@ python3 -m unittest discover -s tests -v
 
 The tests cover the pure logic (sleep decisions, project matching, config round-trip, Ghostty script) and need neither tmux nor Claude.
 
+## Contributing
+
+Issues and pull requests are welcome. For a larger change, please open an issue first to agree on the approach, and add a test with every fix.
+
 ## License
 
 MIT
+
+---
+
+Built and maintained by [Emilio Gappa](https://gappa.me) · [LinkedIn](https://www.linkedin.com/in/emiliogappa/)
